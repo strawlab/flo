@@ -118,11 +118,6 @@ pub fn payload_derive(input: TokenStream) -> TokenStream {
                         .map(|info| &info.variable)
                         .collect::<Vec<_>>();
 
-                    let fields = fields_info
-                        .iter()
-                        .map(|info| info.ident.as_ref().unwrap())
-                        .collect::<Vec<_>>();
-
                     quote! {
                         impl Payload for #ty {
                             fn from_bytes(mut _b: Bytes) -> Result<Self, PayloadParseError>
@@ -131,8 +126,10 @@ pub fn payload_derive(input: TokenStream) -> TokenStream {
                             {
                                 #(#parse_stmts)*
 
+                                // For named fields, each variable is the field's own
+                                // ident, so the shorthand initialiser applies.
                                 Ok(#ty {
-                                    #(#fields: #vars),*
+                                    #(#vars),*
                                 })
                             }
 
@@ -357,7 +354,6 @@ fn get_parser_for_field(info: &FieldInfo) -> Option<TokenStream2> {
                                 idx: elem_idx,
                                 span: info.span,
                                 variable: format_ident!("{}_{}", &info.variable, elem_idx),
-                                ident: None,
                             })
                         })
                         .collect::<Vec<_>>();
@@ -466,7 +462,6 @@ fn get_serializer_for_field(info: &FieldInfo) -> Option<TokenStream2> {
                                 idx: elem_idx,
                                 span: elem_ty.span(),
                                 variable: format_ident!("{}_{}", &info.variable, elem_idx),
-                                ident: None,
                             })
                         })
                         .collect::<Vec<_>>();

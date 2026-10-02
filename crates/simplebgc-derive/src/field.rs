@@ -15,7 +15,6 @@ pub enum FieldKind {
 
 pub struct FieldInfo {
     pub kind: FieldKind,
-    pub ident: Option<Ident>,
     pub variable: Ident,
     pub name: String,
     pub span: Span,
@@ -146,7 +145,6 @@ pub fn get_info_for_field(idx: usize, field: &Field) -> Option<FieldInfo> {
     Some(FieldInfo {
         kind,
         idx,
-        ident: field.ident.clone(),
         name,
         variable,
         span: field.span(),
