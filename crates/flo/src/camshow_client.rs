@@ -29,6 +29,10 @@ pub(crate) enum Command {
 
 const RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one channel endpoint per argument; bundling them would only move the list"
+)]
 pub(crate) async fn run(
     addr: String,
     mut canvas_rx: watch::Receiver<OsdCache>,
@@ -69,6 +73,10 @@ pub(crate) async fn run(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one channel endpoint per argument; bundling them would only move the list"
+)]
 async fn serve_connection(
     stream: TcpStream,
     canvas_rx: &mut watch::Receiver<OsdCache>,
