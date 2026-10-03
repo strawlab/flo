@@ -1,5 +1,16 @@
 # AGENTS.md — Coding agent guidance for flo
 
+## Before declaring a task done
+
+Run every step with the current stable toolchain (`rustup update stable`); CI
+uses the latest stable, so new lints land there first. Skipping a step will
+fail CI.
+
+1. `cargo fmt` — format the code. (`cargo fmt --check` is the CI gate.)
+2. `cargo clippy --workspace --all-targets -- -D warnings` — no lints, no
+   warnings. This catches lints that `RUSTFLAGS="-D warnings"` alone does not.
+3. `cargo test --workspace --all-targets` — must succeed.
+
 ## Version control
 
 - Every commit made by a model should have the model name in the commit summary
