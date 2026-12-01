@@ -68,6 +68,12 @@ pub enum FloCommand {
     SetPreCaptureSeconds(FloatType),
     SetDistCorr(FloatType),
     AdjustFocus(i32),
+    /// Change FLO's detector on one tracking camera, which takes effect from
+    /// the next frame that camera delivers.
+    SetImOpsParams {
+        camera_name: String,
+        params: crate::ImOpsParams,
+    },
     /// Choose what the operator's live view shows. This affects the camshow
     /// display and its RTP stream only — the recording stays the clean webcam.
     SetDisplaySource(crate::DisplaySource),

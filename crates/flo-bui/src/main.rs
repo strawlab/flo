@@ -109,6 +109,40 @@ impl std::fmt::Display for Kbps {
     }
 }
 
+/// The editable fields of one camera's detector. Like the bitrates, these take
+/// the server's values only while unfocused, so a broadcast cannot overwrite a
+/// half-typed number.
+struct ImOpsInputs {
+    threshold: TypedInputStorage<u8>,
+    center_x: TypedInputStorage<u32>,
+    center_y: TypedInputStorage<u32>,
+}
+
+impl ImOpsInputs {
+    fn new(params: ImOpsParams) -> Self {
+        Self {
+            threshold: TypedInputStorage::from_initial(params.threshold),
+            center_x: TypedInputStorage::from_initial(params.center_x),
+            center_y: TypedInputStorage::from_initial(params.center_y),
+        }
+    }
+
+    fn set_if_not_focused(&mut self, params: ImOpsParams) {
+        self.threshold.set_if_not_focused(params.threshold);
+        self.center_x.set_if_not_focused(params.center_x);
+        self.center_y.set_if_not_focused(params.center_y);
+    }
+
+    /// All three fields, if all three parse.
+    fn parsed(&self) -> Option<ImOpsParams> {
+        Some(ImOpsParams {
+            threshold: self.threshold.parsed().ok()?,
+            center_x: self.center_x.parsed().ok()?,
+            center_y: self.center_y.parsed().ok()?,
+        })
+    }
+}
+
 struct App {
     floz_recording_path: Option<RecordingPath>,
     webcam_recording_path: Option<RecordingPath>,
@@ -147,6 +181,8 @@ struct App {
     /// half-typed number. As with the home-position fields, the storage takes
     /// the server's value only while the input is unfocused.
     rtp_bitrates: BTreeMap<SocketAddr, TypedInputStorage<Kbps>>,
+    /// One set of detector fields per tracking camera, keyed by camera name.
+    imops_inputs: BTreeMap<String, ImOpsInputs>,
     adding_rtp_target: bool,
     new_rtp_target: String,
     new_rtp_bitrate: String,
@@ -191,6 +227,8 @@ enum Msg {
     SetRtpTargetBitrate(SocketAddr, Kbps),
     SetRtpTargetEnabled(SocketAddr, bool),
     SetRtpSendEnabled(bool),
+    /// Send the named camera's detector fields, if they all parse.
+    SetImOpsParams(String),
     ConfirmRemoveRtpTarget(String),
     CancelRemoveRtpTarget,
     RemoveRtpTarget,
@@ -348,6 +386,7 @@ impl Component for App {
                 Interval::new(1_000, move || link.send_message(Msg::RenderView))
             },
             rtp_bitrates: BTreeMap::new(),
+            imops_inputs: BTreeMap::new(),
             adding_rtp_target: false,
             new_rtp_target: String::new(),
             new_rtp_bitrate: flo_core::DEFAULT_RTP_BITRATE_KBPS.to_string(),
@@ -513,6 +552,22 @@ impl Component for App {
                 self.send_message(flo_core::FloCommand::SetRtpSendEnabled(enable), ctx);
                 return false; // Don't update DOM; wait for backend state.
             }
+            Msg::SetImOpsParams(camera_name) => {
+                if let Some(params) = self
+                    .imops_inputs
+                    .get(&camera_name)
+                    .and_then(ImOpsInputs::parsed)
+                {
+                    self.send_message(
+                        flo_core::FloCommand::SetImOpsParams {
+                            camera_name,
+                            params,
+                        },
+                        ctx,
+                    );
+                }
+                return false; // Don't update DOM; wait for backend state.
+            }
             Msg::ConfirmRemoveRtpTarget(target) => {
                 self.rtp_target_pending_removal = Some(target);
             }
@@ -601,6 +656,19 @@ impl Component for App {
                                             TypedInputStorage::from_initial(bitrate.clone())
                                         })
                                         .set_if_not_focused(bitrate);
+                                }
+
+                                self.imops_inputs.retain(|name, _| {
+                                    new_state
+                                        .imops
+                                        .iter()
+                                        .any(|camera| &camera.camera_name == name)
+                                });
+                                for camera in &new_state.imops {
+                                    self.imops_inputs
+                                        .entry(camera.camera_name.clone())
+                                        .or_insert_with(|| ImOpsInputs::new(camera.params))
+                                        .set_if_not_focused(camera.params);
                                 }
 
                                 self.last_state = Some(new_state);
@@ -695,6 +763,7 @@ impl Component for App {
                         { self.camshow_display_view(ctx) }
                     }
                 </div>
+                { self.imops_view(ctx) }
                 { self.mavlink_view() }
                 if self.camshow_is_configured() {
                     <div class="border-1px">
@@ -756,6 +825,14 @@ impl Component for App {
             </div>
         }
     }
+}
+
+/// A callback sending the named camera's detector fields when one of them is
+/// committed (Enter or leaving the field).
+fn imops_sender<T: 'static>(ctx: &Context<App>, camera_name: &str) -> Callback<T> {
+    let camera_name = camera_name.to_owned();
+    ctx.link()
+        .callback(move |_: T| Msg::SetImOpsParams(camera_name.clone()))
 }
 
 impl App {
@@ -1088,6 +1165,75 @@ impl App {
                     { self.webcam_preview_link() }
                 }
             </ul>
+        }
+    }
+
+    /// FLO's own detector on each tracking camera: the threshold-and-moments
+    /// pass whose centroid FLO tracks. Not to be confused with the ImOps panel
+    /// Strand Camera's own BUI once had, which drove a separate detector FLO
+    /// never read.
+    ///
+    /// Whether detection runs at all is shown but not editable: switching it
+    /// off would stop tracking, so that stays a config-file change.
+    fn imops_view(&self, ctx: &Context<Self>) -> Html {
+        let Some(state) = self.last_state.as_ref() else {
+            return html! {};
+        };
+        if state.imops.is_empty() {
+            return html! {};
+        }
+        html! {
+            <div class="border-1px">
+                <h2>{"Detection"}</h2>
+                <div class="my-padding">
+                    <p>{"Changes apply from the next frame, also while tracking, and are \
+                         written to FLO's log and to a running recording."}</p>
+                    { for state.imops.iter().map(|camera| {
+                        let Some(inputs) = self.imops_inputs.get(&camera.camera_name) else {
+                            return html! {};
+                        };
+                        let role = match camera.role {
+                            StrandCamRole::Main => "Main",
+                            StrandCamRole::Secondary => "Secondary",
+                        };
+                        // Each field sends all three, so editing one never
+                        // resends another's stale value.
+                        let send_threshold = imops_sender::<u8>(ctx, &camera.camera_name);
+                        let send_center_x = imops_sender::<u32>(ctx, &camera.camera_name);
+                        let send_center_y = imops_sender::<u32>(ctx, &camera.camera_name);
+                        html! {
+                            <div key={camera.camera_name.clone()}>
+                                <h3>{format!("{} ({role})", camera.camera_name)}</h3>
+                                if !camera.enabled {
+                                    <p>{"Detection is off for this camera (imops.enabled: false \
+                                         in the config file)."}</p>
+                                }
+                                <label class="field-row">{"Threshold (0-255)"}
+                                    <TypedInput<u8>
+                                        storage={inputs.threshold.clone()}
+                                        placeholder={"threshold"}
+                                        on_send_valid={send_threshold}
+                                        />
+                                </label>
+                                <label class="field-row">{"Center x (pixels)"}
+                                    <TypedInput<u32>
+                                        storage={inputs.center_x.clone()}
+                                        placeholder={"x"}
+                                        on_send_valid={send_center_x}
+                                        />
+                                </label>
+                                <label class="field-row">{"Center y (pixels)"}
+                                    <TypedInput<u32>
+                                        storage={inputs.center_y.clone()}
+                                        placeholder={"y"}
+                                        on_send_valid={send_center_y}
+                                        />
+                                </label>
+                            </div>
+                        }
+                    }) }
+                </div>
+            </div>
         }
     }
 

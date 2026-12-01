@@ -146,6 +146,54 @@ impl DisplaySource {
     }
 }
 
+/// The parameters of FLO's threshold-and-moments detector which the operator
+/// may change while FLO runs. Start-up values come from each camera's `imops`
+/// block in the `flo-strand-cam` config section.
+///
+/// Whether the detector runs at all is deliberately not among them: switching
+/// detection off would switch tracking off, possibly mid-flight, so that stays
+/// a config-file change and a restart.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone, Copy)]
+pub struct ImOpsParams {
+    /// Pixels darker than this are excluded before the moments are taken.
+    pub threshold: u8,
+    /// The image point the controller steers the subject towards.
+    pub center_x: u32,
+    pub center_y: u32,
+}
+
+/// One tracking camera's detector as the BUI shows it.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
+pub struct CameraImOps {
+    pub camera_name: String,
+    pub role: StrandCamRole,
+    /// Fixed at start-up; see [`ImOpsParams`] for why.
+    pub enabled: bool,
+    pub params: ImOpsParams,
+}
+
+/// FLO's detector settings in effect when a recording began, saved as
+/// [`IMOPS_FNAME`]. Changes made during the recording are in
+/// [`BROADWAY_FNAME`] as [`FloCommand::SetImOpsParams`] commands.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
+pub struct ImOpsSettings {
+    /// [`IMOPS_SCHEMA_VERSION`] when written.
+    pub schema_version: u32,
+    pub cameras: Vec<CameraImOps>,
+}
+
+/// The layout version of [`IMOPS_FNAME`] this build writes.
+pub const IMOPS_SCHEMA_VERSION: u32 = 1;
+
+impl ImOpsSettings {
+    pub fn new(cameras: Vec<CameraImOps>) -> Self {
+        Self {
+            schema_version: IMOPS_SCHEMA_VERSION,
+            cameras,
+        }
+    }
+}
+
 /// Runtime information needed to show a connected Strand Camera in the BUI.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]
 pub struct StrandCamProxyInfo {
@@ -192,6 +240,9 @@ pub const VERSIONS_FNAME: &str = "versions.yaml";
 /// Newline-delimited JSON log of [`StampedBMsg`] events (detections, mode
 /// changes, commands) recorded during a session.
 pub const BROADWAY_FNAME: &str = "broadway.jsonl";
+/// FLO's detector settings as they were when the recording began. See
+/// [`ImOpsSettings`].
+pub const IMOPS_FNAME: &str = "imops.yaml";
 /// Verbatim RTCM3 correction stream received from the NTRIP caster.
 ///
 /// A byte-for-byte copy of the frames FLO relayed to the flight controller, in
@@ -903,6 +954,10 @@ pub struct DeviceState {
     /// show, and the field is left out of the state event entirely.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mavlink: Option<MavlinkState>,
+    /// FLO's detector on each tracking camera, in the order the cameras were
+    /// registered. Empty when no camera host runs a detector.
+    #[serde(default)]
+    pub imops: Vec<CameraImOps>,
 }
 
 /// FLO state which is not shared with the BUI.
@@ -1464,6 +1519,7 @@ impl DeviceState {
             rtp_send_enabled: default_true(),
             record_tracking_cam_mp4: default_true(),
             mavlink: None,
+            imops: Vec::new(),
         }
     }
 }
@@ -1556,6 +1612,13 @@ pub enum SaveToDiskMsg {
     /// starts, the buffered data is written first, so the recording includes
     /// the preceding window. See [`FloCommand::SetPreCaptureSeconds`].
     SetPreCaptureSeconds(FloatType),
+    /// FLO's detector settings, sent at start-up and again after every change.
+    ///
+    /// The writer keeps the latest and writes it into each recording when the
+    /// recording is created, as [`IMOPS_FNAME`]. It is not rewritten during a
+    /// recording: the change itself is logged in [`BROADWAY_FNAME`], and the
+    /// file keeps saying what the recording started with.
+    ImOpsSettings(ImOpsSettings),
     /// New centroid data
     CentroidData((chrono::DateTime<chrono::Local>, MomentCentroid)),
     /// New tracking state data

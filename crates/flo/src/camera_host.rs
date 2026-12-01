@@ -26,6 +26,18 @@ pub struct CameraRegistration {
     /// Frame rate used to convert FLO's pre-capture duration into this
     /// camera's post-trigger buffer frame count.
     pub expected_fps: Option<f64>,
+    /// This camera's detector, when the host runs one. FLO publishes it to the
+    /// BUI and applies the operator's changes through it.
+    pub imops: Option<ImOpsControl>,
+}
+
+/// FLO's handle on the detector a [`CameraHost`] runs for one camera.
+pub struct ImOpsControl {
+    /// Whether the detector runs at all. Fixed for the life of the host.
+    pub enabled: bool,
+    /// The detector's current parameters. The host reads every change from
+    /// this and applies it from the next frame; FLO is the only writer.
+    pub params_tx: tokio::sync::watch::Sender<flo_core::ImOpsParams>,
 }
 
 /// Runtime resources made available to an in-process [`CameraHost`].

@@ -48,8 +48,21 @@ per-camera HTTP address.
 
 ### Detection is FLO's, and only FLO's
 
-The `imops` block above is the only control over the detection that feeds FLO,
-and it is read once at startup: turning detection off means `enabled: false`
+The `imops` block above configures the detection that feeds FLO. Its
+`threshold`, `center_x` and `center_y` are where each camera starts; the
+**Detection** panel of FLO's own BUI changes them while FLO runs, through
+`FloCommand::SetImOpsParams`, and the camera's ImOps worker applies a change from
+the next frame it processes. Every change is:
+
+- logged at `info` by FLO's coordinator, so it reaches FLO's log file as it
+  happens, recording or not;
+- recorded in a running recording's `broadway.jsonl`, stamped, like every other
+  command (and held in the pre-capture buffer when one is configured);
+- passed to the `.floz` writer, which writes the settings in effect into each
+  new recording as `imops.yaml`.
+
+`enabled` is not editable at runtime: switching detection off would switch
+tracking off, possibly mid-flight. Turning detection off means `enabled: false`
 and a restart.
 
 Strand Camera has a detector of its own — a separate one, enabled from its

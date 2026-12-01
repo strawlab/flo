@@ -248,14 +248,47 @@ fn default_threshold() -> u8 {
 }
 
 impl ImOpsConfig {
-    /// The detector state FLO owns for one embedded camera. Strand Camera only
-    /// receives frames; it no longer needs a configuration channel for ImOps.
-    fn processor_config(self) -> ImOpsProcessorConfig {
-        ImOpsProcessorConfig {
+    /// The detector parameters the camera starts with. The operator may change
+    /// them from FLO's BUI afterwards; `enabled` stays as configured.
+    fn initial_params(self) -> flo_core::ImOpsParams {
+        flo_core::ImOpsParams {
             threshold: self.threshold,
             center_x: self.center_x,
             center_y: self.center_y,
         }
+    }
+}
+
+fn processor_config(params: flo_core::ImOpsParams) -> ImOpsProcessorConfig {
+    ImOpsProcessorConfig {
+        threshold: params.threshold,
+        center_x: params.center_x,
+        center_y: params.center_y,
+    }
+}
+
+/// One camera's detector, following the parameters FLO publishes for it.
+struct LiveImOpsProcessor {
+    params: watch::Receiver<flo_core::ImOpsParams>,
+    processor: ImOpsProcessor,
+}
+
+impl LiveImOpsProcessor {
+    fn new(mut params: watch::Receiver<flo_core::ImOpsParams>) -> Self {
+        let processor = ImOpsProcessor::new(processor_config(*params.borrow_and_update()));
+        Self { params, processor }
+    }
+
+    /// The detector to use for the next frame, with any change FLO has made
+    /// since the last frame applied. FLO's coordinator logs the change. A
+    /// closed channel only means FLO is shutting down, and the last parameters
+    /// stay in force.
+    fn current(&mut self) -> &ImOpsProcessor {
+        if self.params.has_changed().unwrap_or(false) {
+            self.processor =
+                ImOpsProcessor::new(processor_config(*self.params.borrow_and_update()));
+        }
+        &self.processor
     }
 }
 
@@ -270,10 +303,14 @@ struct CameraControlChannels {
     main_router_rx: Mutex<Option<oneshot::Receiver<axum::Router>>>,
     secondary_router_tx: Mutex<Option<oneshot::Sender<axum::Router>>>,
     secondary_router_rx: Mutex<Option<oneshot::Receiver<axum::Router>>>,
+    /// FLO writes the operator's detector changes here; each camera's ImOps
+    /// worker reads them.
+    main_imops_tx: watch::Sender<flo_core::ImOpsParams>,
+    secondary_imops_tx: Option<watch::Sender<flo_core::ImOpsParams>>,
 }
 
 impl CameraControlChannels {
-    fn new() -> Self {
+    fn new(config: &CameraHostConfig) -> Self {
         let (main_tx, main_rx) = mpsc::channel(CAMERA_CONTROL_QUEUE_CAPACITY);
         let (secondary_tx, secondary_rx) = mpsc::channel(CAMERA_CONTROL_QUEUE_CAPACITY);
         let (main_router_tx, main_router_rx) = oneshot::channel();
@@ -287,6 +324,11 @@ impl CameraControlChannels {
             main_router_rx: Mutex::new(Some(main_router_rx)),
             secondary_router_tx: Mutex::new(Some(secondary_router_tx)),
             secondary_router_rx: Mutex::new(Some(secondary_router_rx)),
+            main_imops_tx: watch::Sender::new(config.main.imops.initial_params()),
+            secondary_imops_tx: config
+                .secondary
+                .as_ref()
+                .map(|secondary| watch::Sender::new(secondary.imops.initial_params())),
         }
     }
 
@@ -352,6 +394,10 @@ impl StrandCamHost {
             router_rx: Some(self.controls.take_main_router_receiver()),
             control_tx: Some(self.controls.main_tx.clone()),
             expected_fps: self.config.main.expected_fps,
+            imops: Some(flo::ImOpsControl {
+                enabled: self.config.main.imops.enabled,
+                params_tx: self.controls.main_imops_tx.clone(),
+            }),
         }];
         if let Some(secondary) = &self.config.secondary {
             registrations.push(flo::CameraRegistration {
@@ -360,6 +406,12 @@ impl StrandCamHost {
                 router_rx: Some(self.controls.take_secondary_router_receiver()),
                 control_tx: Some(self.controls.secondary_tx.clone()),
                 expected_fps: secondary.expected_fps,
+                imops: self.controls.secondary_imops_tx.clone().map(|params_tx| {
+                    flo::ImOpsControl {
+                        enabled: secondary.imops.enabled,
+                        params_tx,
+                    }
+                }),
             });
         }
         registrations
@@ -410,6 +462,7 @@ impl StrandCamHost {
                 self.controls.main_tx.clone(),
                 self.controls.take_main_receiver(),
                 self.controls.take_main_router_sender(),
+                self.controls.main_imops_tx.subscribe(),
                 main_frame_sink,
                 main_frames,
                 main_relay_tx,
@@ -421,6 +474,11 @@ impl StrandCamHost {
                     self.controls.secondary_tx.clone(),
                     self.controls.take_secondary_receiver(),
                     self.controls.take_secondary_router_sender(),
+                    self.controls
+                        .secondary_imops_tx
+                        .as_ref()
+                        .expect("secondary detector parameters exist with secondary config")
+                        .subscribe(),
                     secondary_frame_sink
                         .expect("secondary frame sink exists with secondary config"),
                     secondary_frames
@@ -508,6 +566,7 @@ impl CameraRuntime {
         cam_args_tx: mpsc::Sender<CamArg>,
         cam_args_rx: mpsc::Receiver<CamArg>,
         router_tx: oneshot::Sender<axum::Router>,
+        imops_params: watch::Receiver<flo_core::ImOpsParams>,
         frame_sink: mpsc::Sender<HostFrame>,
         frames: mpsc::Receiver<HostFrame>,
         relay_tx: Option<mpsc::Sender<HostFrame>>,
@@ -516,7 +575,8 @@ impl CameraRuntime {
         let (annotation_tx, annotation_rx) = watch::channel(HostAnnotation::default());
         let imops_worker = spawn_imops_worker(
             config.camera_name.clone(),
-            config.imops,
+            config.imops.enabled,
+            imops_params,
             frames,
             centroid_tx,
             relay_tx,
@@ -552,7 +612,8 @@ fn send_initial_camera_args(config: &CameraConfig, cam_args_tx: &mpsc::Sender<Ca
 
 fn spawn_imops_worker(
     camera_name: String,
-    config: ImOpsConfig,
+    enabled: bool,
+    params: watch::Receiver<flo_core::ImOpsParams>,
     mut frames: mpsc::Receiver<HostFrame>,
     centroid_tx: flo::CentroidInputSender,
     relay_tx: Option<mpsc::Sender<HostFrame>>,
@@ -561,7 +622,7 @@ fn spawn_imops_worker(
     std::thread::Builder::new()
         .name(format!("flo-imops-{camera_name}"))
         .spawn(move || {
-            let processor = ImOpsProcessor::new(config.processor_config());
+            let mut processor = LiveImOpsProcessor::new(params);
             while let Some(frame) = frames.blocking_recv() {
                 if let Some(relay_tx) = &relay_tx {
                     // Display is best-effort. Detection has already received
@@ -570,8 +631,8 @@ fn spawn_imops_worker(
                     let _ = relay_tx.try_send(frame.clone());
                 }
 
-                let detection = if config.enabled {
-                    process_host_frame(&processor, &camera_name, &frame)
+                let detection = if enabled {
+                    process_host_frame(processor.current(), &camera_name, &frame)
                 } else {
                     None
                 };
@@ -1131,8 +1192,8 @@ fn compose_options(
         ));
     }
     options.camera_host = Some(Box::new(StrandCamHost {
+        controls: CameraControlChannels::new(&config),
         config,
-        controls: CameraControlChannels::new(),
     }));
     Ok(options)
 }
@@ -1236,13 +1297,65 @@ mod tests {
 
         assert!(!config.enabled);
         assert_eq!(
-            config.processor_config(),
+            processor_config(config.initial_params()),
             ImOpsProcessorConfig {
                 threshold: 123,
                 center_x: 456,
                 center_y: 789,
             }
         );
+    }
+
+    /// A 4x4 frame with a dim pixel at (1, 2) and a bright one at (3, 0).
+    fn two_pixel_frame() -> HostFrame {
+        let mut data = vec![0u8; 16];
+        data[2 * 4 + 1] = 100;
+        data[3] = 250;
+        let image = OImage::<Mono8>::new(4, 4, 4, data).unwrap();
+        HostFrame {
+            image: std::sync::Arc::new(strand_dynamic_frame::DynamicFrameOwned::from_static(image)),
+            frame_number: 7,
+            timestamp: chrono::DateTime::UNIX_EPOCH,
+            timestamp_source: strand_cam::TimestampSource::HostAcquiredTimestamp,
+        }
+    }
+
+    #[test]
+    fn detector_follows_parameter_changes_from_the_next_frame() {
+        let params = flo_core::ImOpsParams {
+            threshold: 200,
+            center_x: 1,
+            center_y: 2,
+        };
+        let params_tx = watch::Sender::new(params);
+        let mut live = LiveImOpsProcessor::new(params_tx.subscribe());
+        let frame = two_pixel_frame();
+
+        let detection = process_host_frame(live.current(), "main", &frame).unwrap();
+        assert_eq!(
+            detection.centroid,
+            Some(flo_imops::ImagePoint { x: 3.0, y: 0.0 }),
+            "only the bright pixel passes a threshold of 200"
+        );
+        assert_eq!((detection.center_x, detection.center_y), (1, 2));
+
+        params_tx.send_replace(flo_core::ImOpsParams {
+            threshold: 50,
+            center_x: 10,
+            center_y: 20,
+        });
+        let detection = process_host_frame(live.current(), "main", &frame).unwrap();
+        assert_eq!(
+            detection.centroid,
+            Some(flo_imops::ImagePoint { x: 2.0, y: 1.0 }),
+            "both pixels pass a threshold of 50"
+        );
+        assert_eq!((detection.center_x, detection.center_y), (10, 20));
+
+        // FLO going away leaves the last parameters in force.
+        drop(params_tx);
+        let detection = process_host_frame(live.current(), "main", &frame).unwrap();
+        assert_eq!((detection.center_x, detection.center_y), (10, 20));
     }
 
     #[test]
@@ -1508,8 +1621,8 @@ mod tests {
         let (config, _) =
             parse_composed_config(include_str!("../../../config-flo-strand-cam-sim.yaml")).unwrap();
         let camera_host = StrandCamHost {
+            controls: CameraControlChannels::new(&config),
             config,
-            controls: CameraControlChannels::new(),
         };
         let registrations = camera_host.camera_registrations();
 
@@ -1522,6 +1635,16 @@ mod tests {
         assert_eq!(registrations[1].role, flo_core::StrandCamRole::Secondary);
         assert_eq!(registrations[1].name, "simcam1");
         assert!(registrations[1].router_rx.is_some());
+
+        // Each camera offers FLO its detector, starting from its config block.
+        for (registration, camera) in registrations.iter().zip([
+            &camera_host.config.main,
+            camera_host.config.secondary.as_ref().unwrap(),
+        ]) {
+            let imops = registration.imops.as_ref().expect("detector is offered");
+            assert_eq!(imops.enabled, camera.imops.enabled);
+            assert_eq!(*imops.params_tx.borrow(), camera.imops.initial_params());
+        }
     }
 
     #[test]

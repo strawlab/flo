@@ -66,7 +66,7 @@ mod webcam_preview_client;
 mod writing_state;
 mod zip_dir;
 
-pub use camera_host::{CameraHost, CameraHostContext, CameraRegistration};
+pub use camera_host::{CameraHost, CameraHostContext, CameraRegistration, ImOpsControl};
 pub use extension::{Extension, ExtensionContext, OsdOverlay};
 pub use osd::DroneStatus;
 
@@ -329,6 +329,9 @@ struct FloCoordinator<'a> {
     highmag_visible_recorder: Option<h264_recorder::H264Recorder>,
     /// Seconds of data currently held in the writer's pre-capture buffer.
     precapture_buffered_rx: watch::Receiver<f64>,
+    /// Where to apply detector changes, by camera name. The values in effect
+    /// are in `my_state.imops`.
+    imops_tx: std::collections::BTreeMap<String, watch::Sender<flo_core::ImOpsParams>>,
 }
 
 impl<'a> FloCoordinator<'a> {
@@ -357,6 +360,27 @@ impl<'a> FloCoordinator<'a> {
             embedded,
             ..
         } = strand_cams;
+        let mut my_state = my_state;
+        let mut imops_tx = std::collections::BTreeMap::new();
+        for camera in &embedded {
+            let Some(imops) = &camera.imops else {
+                continue;
+            };
+            my_state.imops.push(flo_core::CameraImOps {
+                camera_name: camera.name.clone(),
+                role: camera.role,
+                enabled: imops.enabled,
+                params: *imops.params_tx.borrow(),
+            });
+            imops_tx.insert(camera.name.clone(), imops.params_tx.clone());
+        }
+        // Every recording records the detector settings it started with, so
+        // the writer needs them before the first recording can begin.
+        if !my_state.imops.is_empty() {
+            let _ = flo_saver_tx.send(SaveToDiskMsg::ImOpsSettings(flo_core::ImOpsSettings::new(
+                my_state.imops.clone(),
+            )));
+        }
         let main_embedded = embedded
             .iter()
             .find(|camera| camera.role == StrandCamRole::Main);
@@ -409,7 +433,62 @@ impl<'a> FloCoordinator<'a> {
             camshow_precapture_secs_tx,
             highmag_visible_recorder: None,
             precapture_buffered_rx,
+            imops_tx,
         }
+    }
+
+    /// Apply the operator's change to one camera's detector.
+    ///
+    /// The change is logged at `info`, which reaches the session's log file
+    /// whether or not a recording is running. The command itself is logged in
+    /// a running recording's `broadway.jsonl` like every other, and the writer
+    /// is given the new settings so later recordings start from them.
+    fn set_imops_params(
+        &mut self,
+        camera_name: &str,
+        params: flo_core::ImOpsParams,
+        src: &CommandSource,
+    ) -> Result<()> {
+        let (Some(params_tx), Some(camera)) = (
+            self.imops_tx.get(camera_name),
+            self.my_state
+                .imops
+                .iter_mut()
+                .find(|camera| camera.camera_name == camera_name),
+        ) else {
+            tracing::warn!(
+                "{src:?} asked to change the detector on camera {camera_name:?}, which has no \
+                 FLO detector; ignoring it"
+            );
+            return Ok(());
+        };
+        let old = camera.params;
+        if old == params {
+            return Ok(());
+        }
+        tracing::info!(
+            "{src:?} changed FLO's detector on camera {camera_name:?}: threshold {} -> {}, \
+             center ({}, {}) -> ({}, {})",
+            old.threshold,
+            params.threshold,
+            old.center_x,
+            old.center_y,
+            params.center_x,
+            params.center_y,
+        );
+        camera.params = params;
+        params_tx.send_replace(params);
+        if params_tx.is_closed() {
+            tracing::warn!(
+                "camera {camera_name:?}'s detector has stopped, so the change cannot take effect"
+            );
+        }
+        self.flo_saver_tx
+            .send(SaveToDiskMsg::ImOpsSettings(flo_core::ImOpsSettings::new(
+                self.my_state.imops.clone(),
+            )))?;
+        self.from_device_http_tx.send(self.my_state.clone())?;
+        Ok(())
     }
 
     fn on_new_motor_position(&mut self, motor_position: MotorPositionResult) -> Result<()> {
@@ -1129,6 +1208,12 @@ impl<'a> FloCoordinator<'a> {
                     // a camshow restart would quietly resume streaming.
                     self.publish_rtp_targets()?;
                 }
+            }
+            FloCommand::SetImOpsParams {
+                camera_name,
+                params,
+            } => {
+                self.set_imops_params(&camera_name, params, &src)?;
             }
             FloCommand::SetRecordingState(enable) => {
                 if enable {
@@ -2790,6 +2875,7 @@ mod tests {
             router_rx: None,
             control_tx: None,
             expected_fps: None,
+            imops: None,
         }
     }
 
@@ -2869,6 +2955,111 @@ mod tests {
         };
 
         assert_eq!(cameras.proxy_info().len(), 2);
+    }
+
+    /// The operator's detector change reaches the camera, the BUI's state and
+    /// the writer (so later recordings start from it); a change for a camera
+    /// without FLO's detector changes nothing.
+    #[test]
+    fn detector_changes_reach_the_camera_the_bui_and_the_writer() {
+        let initial = flo_core::ImOpsParams {
+            threshold: 200,
+            center_x: 640,
+            center_y: 512,
+        };
+        let params_tx = watch::Sender::new(initial);
+        let mut params_rx = params_tx.subscribe();
+        let mut main = embedded_camera(StrandCamRole::Main, "main");
+        main.imops = Some(ImOpsControl {
+            enabled: true,
+            params_tx,
+        });
+        let strand_cams = InitializedStrandCams {
+            secondary_cam_name: None,
+            embedded: vec![main],
+            embedded_routers: flo_webserver::EmbeddedStrandCamRouters::new(),
+        };
+
+        let mut device_config = FloControllerConfig::default();
+        let (flo_saver_tx, mut flo_saver_rx) = mpsc::unbounded_channel();
+        let device_id = flo_core::DeviceId::new([0; flo_core::DEVICE_ID_LEN]);
+        let (motors_tx, _motors_rx) = watch::channel(MotorValueCache::default());
+        let (processing_feedback_tx, _processing_feedback_rx) =
+            watch::channel(ProcessingFeedback {
+                updated_at: chrono::Utc::now(),
+                motor_readout: None,
+                motor_command: MotorValueCache::default(),
+                tracking_mode: DeviceMode::default(),
+            });
+        let (from_device_http_tx, from_device_http_rx) =
+            watch::channel(DeviceState::new(device_id.clone()));
+        let (display_source_tx, _display_source_rx) = watch::channel(DisplaySource::default());
+        let (rtp_targets_tx, _rtp_targets_rx) = watch::channel(Vec::new());
+        let (camshow_precapture_secs_tx, _camshow_precapture_secs_rx) = watch::channel(0.0);
+        let (_precapture_buffered_tx, precapture_buffered_rx) = watch::channel(0.0);
+        let data_dir = camino::Utf8PathBuf::from("/nonexistent");
+        let mut coordinator = FloCoordinator::new(
+            &mut device_config,
+            flo_saver_tx,
+            None,
+            DeviceState::new(device_id),
+            LocalFloState::default(),
+            motors_tx,
+            processing_feedback_tx,
+            None,
+            from_device_http_tx,
+            Broadway::new(10, 10),
+            None,
+            display_source_tx,
+            rtp_targets_tx,
+            camshow_precapture_secs_tx,
+            &data_dir,
+            precapture_buffered_rx,
+            strand_cams,
+        );
+
+        let expected_settings = |params| {
+            SaveToDiskMsg::ImOpsSettings(flo_core::ImOpsSettings::new(vec![
+                flo_core::CameraImOps {
+                    camera_name: "main".into(),
+                    role: StrandCamRole::Main,
+                    enabled: true,
+                    params,
+                },
+            ]))
+        };
+        let next_settings = |rx: &mut mpsc::UnboundedReceiver<SaveToDiskMsg>| {
+            format!("{:?}", rx.try_recv().expect("writer was sent the settings"))
+        };
+        assert_eq!(
+            next_settings(&mut flo_saver_rx),
+            format!("{:?}", expected_settings(initial)),
+            "the writer knows the start-up settings before any recording"
+        );
+        assert_eq!(coordinator.my_state.imops[0].params, initial);
+
+        let changed = flo_core::ImOpsParams {
+            threshold: 150,
+            center_x: 600,
+            center_y: 500,
+        };
+        coordinator
+            .set_imops_params("main", changed, &CommandSource::Bui)
+            .unwrap();
+        assert!(params_rx.has_changed().unwrap());
+        assert_eq!(*params_rx.borrow_and_update(), changed);
+        assert_eq!(from_device_http_rx.borrow().imops[0].params, changed);
+        assert_eq!(
+            next_settings(&mut flo_saver_rx),
+            format!("{:?}", expected_settings(changed))
+        );
+
+        coordinator
+            .set_imops_params("no-such-camera", initial, &CommandSource::Bui)
+            .unwrap();
+        assert!(!params_rx.has_changed().unwrap());
+        assert!(flo_saver_rx.try_recv().is_err());
+        assert_eq!(coordinator.my_state.imops[0].params, changed);
     }
 
     #[tokio::test]

@@ -464,22 +464,90 @@ fn test_px4_params() -> Px4Params {
     }
 }
 
-/// Read every recording in the session back and return its parameter file, if
-/// it has one.
+/// Read a recording back and return one of its YAML members, if it has it.
 #[cfg(test)]
-fn read_px4_params(floz_path: &camino::Utf8Path) -> Result<Option<Px4Params>> {
+fn read_yaml_member<T: serde::de::DeserializeOwned>(
+    floz_path: &camino::Utf8Path,
+    member: &str,
+) -> Result<Option<T>> {
     use std::io::Read as _;
 
     let fd = std::fs::File::open(floz_path)?;
     let mut archive = zip::ZipArchive::new(std::io::BufReader::new(fd))?;
     let mut saved = String::new();
-    match archive.by_name(flo_core::PX4_PARAMS_FNAME) {
+    match archive.by_name(member) {
         core::result::Result::Ok(mut entry) => {
             entry.read_to_string(&mut saved)?;
         }
         Err(_) => return Ok(None),
     }
     Ok(Some(serde_yaml::from_str(&saved)?))
+}
+
+#[cfg(test)]
+fn read_px4_params(floz_path: &camino::Utf8Path) -> Result<Option<Px4Params>> {
+    read_yaml_member(floz_path, flo_core::PX4_PARAMS_FNAME)
+}
+
+#[cfg(test)]
+fn test_imops_settings(threshold: u8) -> flo_core::ImOpsSettings {
+    flo_core::ImOpsSettings::new(vec![flo_core::CameraImOps {
+        camera_name: "main".into(),
+        role: flo_core::StrandCamRole::Main,
+        enabled: true,
+        params: flo_core::ImOpsParams {
+            threshold,
+            center_x: 640,
+            center_y: 512,
+        },
+    }])
+}
+
+/// A recording says what the detector was set to when it began, even when the
+/// operator changes it part way through -- the change is a command and is
+/// logged as one -- and the next recording starts from the changed settings.
+#[test]
+fn test_imops_settings_are_those_at_recording_start() -> Result<()> {
+    let base_dir = tempfile::tempdir()?;
+    let first = camino::Utf8PathBuf::from_path_buf(base_dir.path().join("first.flo"))
+        .expect("tempdir path must be valid utf-8");
+    let second = camino::Utf8PathBuf::from_path_buf(base_dir.path().join("second.flo"))
+        .expect("tempdir path must be valid utf-8");
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let config = FloControllerConfig::default();
+    let (buffered_secs_tx, _buffered_secs_rx) = tokio::sync::watch::channel(0.0);
+    let handle = std::thread::spawn(move || {
+        writer_task_main(rx, &config, None, &test_versions(), buffered_secs_tx)
+    });
+
+    tx.send(SaveToDiskMsg::ImOpsSettings(test_imops_settings(200)))?;
+    tx.send(SaveToDiskMsg::ToggleSavingFloz(Some((
+        chrono::Local::now(),
+        first.clone(),
+        false,
+    ))))?;
+    tx.send(SaveToDiskMsg::ImOpsSettings(test_imops_settings(150)))?;
+    tx.send(SaveToDiskMsg::ToggleSavingFloz(None))?;
+    tx.send(SaveToDiskMsg::ToggleSavingFloz(Some((
+        chrono::Local::now(),
+        second.clone(),
+        false,
+    ))))?;
+    tx.send(SaveToDiskMsg::ToggleSavingFloz(None))?;
+    tx.send(SaveToDiskMsg::Quit)?;
+    drop(tx);
+    handle.join().expect("writer thread panicked")?;
+
+    let read = |path: &camino::Utf8Path| {
+        read_yaml_member::<flo_core::ImOpsSettings>(
+            &path.with_extension("floz"),
+            flo_core::IMOPS_FNAME,
+        )
+    };
+    assert_eq!(read(&first)?, Some(test_imops_settings(200)));
+    assert_eq!(read(&second)?, Some(test_imops_settings(150)));
+    Ok(())
 }
 
 /// Reading the flight controller's parameters takes long enough that a recording
@@ -632,6 +700,9 @@ impl Drop for WriteCloser {
 /// happened to be running" is a real case, not a theoretical one.
 #[derive(Default)]
 struct SessionProvenance {
+    /// FLO's detector settings as of now. Unlike the others this changes during
+    /// the session, so it is written only when a recording is created.
+    imops: Option<flo_core::ImOpsSettings>,
     /// Gimbal encoder offsets, which arrive repeatedly; the latest wins.
     encoder_offsets: Option<GimbalEncoderOffsets>,
     /// The gimbal controller's identity and stored configuration.
@@ -684,6 +755,9 @@ pub(crate) fn writer_task_main(
             SetPreCaptureSeconds(secs) => {
                 precapture.set_window_secs(secs);
                 let _ = buffered_secs_tx.send(precapture.buffered_secs());
+            }
+            ImOpsSettings(settings) => {
+                session_provenance.imops = Some(settings);
             }
             ToggleSavingFloz(values) => {
                 if let Some((creation_time, output_dirname, include_precapture)) = values {
@@ -923,6 +997,13 @@ The archive typically contains:
 - `tracking_state.csv` — per-update tracking estimates and motor commands
   (estimated and observed pan/tilt/distance, motor commands, predictions).
 - `centroid.csv` — subject image coordinates received from the camera.
+- `imops.yaml` — FLO's detector settings (threshold and image center, per
+  tracking camera) in effect when the recording began (`schema_version: 1`). The operator can change
+  these from the BUI while FLO runs; each change made during the recording is
+  in `broadway.jsonl` as a `SetImOpsParams` command, stamped with when it
+  happened. In a post-trigger recording the buffered stretch before the trigger
+  predates this snapshot, so a `SetImOpsParams` in that stretch was made before
+  it, not after.
 - `motor_positions.csv` — measured motor/gimbal positions over time.
 - `encoder_data.csv` — raw gimbal IMU and encoder readings.
 - `encoder_offsets.csv` — gimbal encoder offsets used during the recording.
@@ -1077,6 +1158,10 @@ impl WritingState {
             result.save_encoder_offsets(encoder_offsets)?;
         }
 
+        if let Some(imops) = &session_provenance.imops {
+            result.save_imops_settings(imops)?;
+        }
+
         if let Some(gimbal_provenance) = &session_provenance.gimbal {
             result.save_gimbal_provenance(gimbal_provenance)?;
         }
@@ -1093,7 +1178,8 @@ impl WritingState {
     /// Used both for live messages while recording and for replaying the
     /// pre-capture buffer. Control messages (`Quit`, `ToggleSavingFloz`,
     /// `SetPreCaptureSeconds`, `GimbalEncoderOffsets`, `GimbalProvenance`,
-    /// `Px4Params`) are handled by the caller and never reach here.
+    /// `Px4Params`, `ImOpsSettings`) are handled by the caller and never reach
+    /// here.
     fn save_data_msg(&mut self, msg: SaveToDiskMsg) -> Result<()> {
         use SaveToDiskMsg::*;
         match msg {
@@ -1160,6 +1246,14 @@ impl WritingState {
         let buf = serde_yaml::to_string(params)?;
         let mut fd = std::fs::File::create(path)?;
         fd.write_all(buf.as_bytes())?;
+        Ok(())
+    }
+
+    /// Written once, when the recording is created. Later changes are commands
+    /// and so reach `broadway.jsonl` instead; see [`flo_core::ImOpsSettings`].
+    fn save_imops_settings(&mut self, settings: &flo_core::ImOpsSettings) -> Result<()> {
+        let path = self.output_dirname.join(flo_core::IMOPS_FNAME);
+        std::fs::write(path, serde_yaml::to_string(settings)?)?;
         Ok(())
     }
 

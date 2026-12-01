@@ -99,9 +99,14 @@ flo-strand-cam:
       center_y: 600
 ```
 
-The `imops` block is the only control over the detection that feeds FLO, and it
-is read at startup, so turning detection off means `enabled: false` and a
-restart. Strand Camera's own separate detector, which reports over UDP and which
+The `imops` block sets the detection that feeds FLO. Its `threshold`,
+`center_x` and `center_y` are only starting values: FLO's BUI has a
+**Detection** panel to change them while FLO runs, from the next frame on. Each
+change is written to FLO's log file when it is made, and to a running
+recording's `broadway.jsonl`; every `.floz` also holds the settings it started
+with, in `imops.yaml`. Turning detection off is deliberately not in the BUI — it
+would stop tracking — so that remains `enabled: false` and a restart. Strand
+Camera's own separate detector, which reports over UDP and which
 FLO does not consume, is switched off in each embedded camera — so the camera
 BUI shows no **ImOps Detection** panel to mistake for this one. See
 [the crate README](crates/flo-app/README.md).
