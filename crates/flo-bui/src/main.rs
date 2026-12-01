@@ -133,9 +133,10 @@ impl ImOpsInputs {
         self.center_y.set_if_not_focused(params.center_y);
     }
 
-    /// All three fields, if all three parse.
-    fn parsed(&self) -> Option<ImOpsParams> {
+    /// All three fields, if all three parse, with `enabled` as it is.
+    fn parsed(&self, enabled: bool) -> Option<ImOpsParams> {
         Some(ImOpsParams {
+            enabled,
             threshold: self.threshold.parsed().ok()?,
             center_x: self.center_x.parsed().ok()?,
             center_y: self.center_y.parsed().ok()?,
@@ -229,6 +230,9 @@ enum Msg {
     SetRtpSendEnabled(bool),
     /// Send the named camera's detector fields, if they all parse.
     SetImOpsParams(String),
+    /// Switch the named camera's detector on or off, leaving its other
+    /// settings as they are.
+    SetImOpsEnabled(String, bool),
     ConfirmRemoveRtpTarget(String),
     CancelRemoveRtpTarget,
     RemoveRtpTarget,
@@ -554,14 +558,28 @@ impl Component for App {
             }
             Msg::SetImOpsParams(camera_name) => {
                 if let Some(params) = self
-                    .imops_inputs
-                    .get(&camera_name)
-                    .and_then(ImOpsInputs::parsed)
+                    .imops_params(&camera_name)
+                    .zip(self.imops_inputs.get(&camera_name))
+                    .and_then(|(current, inputs)| inputs.parsed(current.enabled))
                 {
                     self.send_message(
                         flo_core::FloCommand::SetImOpsParams {
                             camera_name,
                             params,
+                        },
+                        ctx,
+                    );
+                }
+                return false; // Don't update DOM; wait for backend state.
+            }
+            Msg::SetImOpsEnabled(camera_name, enabled) => {
+                // The settings in effect with only `enabled` changed, so a
+                // half-typed field elsewhere is not sent along with it.
+                if let Some(current) = self.imops_params(&camera_name) {
+                    self.send_message(
+                        flo_core::FloCommand::SetImOpsParams {
+                            camera_name,
+                            params: ImOpsParams { enabled, ..current },
                         },
                         ctx,
                     );
@@ -1168,13 +1186,22 @@ impl App {
         }
     }
 
+    /// The named camera's detector settings as FLO last reported them.
+    fn imops_params(&self, camera_name: &str) -> Option<ImOpsParams> {
+        self.last_state
+            .as_ref()?
+            .imops
+            .iter()
+            .find(|camera| camera.camera_name == camera_name)
+            .map(|camera| camera.params)
+    }
+
     /// FLO's own detector on each tracking camera: the threshold-and-moments
     /// pass whose centroid FLO tracks. Not to be confused with the ImOps panel
     /// Strand Camera's own BUI once had, which drove a separate detector FLO
     /// never read.
     ///
-    /// Whether detection runs at all is shown but not editable: switching it
-    /// off would stop tracking, so that stays a config-file change.
+    /// Switching a camera's detection off stops tracking from that camera.
     fn imops_view(&self, ctx: &Context<Self>) -> Html {
         let Some(state) = self.last_state.as_ref() else {
             return html! {};
@@ -1186,8 +1213,6 @@ impl App {
             <div class="border-1px">
                 <h2>{"Detection"}</h2>
                 <div class="my-padding">
-                    <p>{"Changes apply from the next frame, also while tracking, and are \
-                         written to FLO's log and to a running recording."}</p>
                     { for state.imops.iter().map(|camera| {
                         let Some(inputs) = self.imops_inputs.get(&camera.camera_name) else {
                             return html! {};
@@ -1204,10 +1229,20 @@ impl App {
                         html! {
                             <div key={camera.camera_name.clone()}>
                                 <h3>{format!("{} ({role})", camera.camera_name)}</h3>
-                                if !camera.enabled {
-                                    <p>{"Detection is off for this camera (imops.enabled: false \
-                                         in the config file)."}</p>
-                                }
+                                <label class="check-row">
+                                    <input
+                                        type="checkbox"
+                                        checked={camera.params.enabled}
+                                        onchange={{
+                                            let camera_name = camera.camera_name.clone();
+                                            let enabled = camera.params.enabled;
+                                            ctx.link().callback(move |_| {
+                                                Msg::SetImOpsEnabled(camera_name.clone(), !enabled)
+                                            })
+                                        }}
+                                        />
+                                    <span>{"Detect"}</span>
+                                </label>
                                 <label class="field-row">{"Threshold (0-255)"}
                                     <TypedInput<u8>
                                         storage={inputs.threshold.clone()}

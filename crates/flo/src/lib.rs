@@ -331,7 +331,7 @@ struct FloCoordinator<'a> {
     precapture_buffered_rx: watch::Receiver<f64>,
     /// Where to apply detector changes, by camera name. The values in effect
     /// are in `my_state.imops`.
-    imops_tx: std::collections::BTreeMap<String, watch::Sender<flo_core::ImOpsParams>>,
+    imops_tx: std::collections::BTreeMap<String, ImOpsControl>,
 }
 
 impl<'a> FloCoordinator<'a> {
@@ -369,10 +369,9 @@ impl<'a> FloCoordinator<'a> {
             my_state.imops.push(flo_core::CameraImOps {
                 camera_name: camera.name.clone(),
                 role: camera.role,
-                enabled: imops.enabled,
-                params: *imops.params_tx.borrow(),
+                params: *imops.borrow(),
             });
-            imops_tx.insert(camera.name.clone(), imops.params_tx.clone());
+            imops_tx.insert(camera.name.clone(), imops.clone());
         }
         // Every recording records the detector settings it started with, so
         // the writer needs them before the first recording can begin.
@@ -449,7 +448,7 @@ impl<'a> FloCoordinator<'a> {
         params: flo_core::ImOpsParams,
         src: &CommandSource,
     ) -> Result<()> {
-        let (Some(params_tx), Some(camera)) = (
+        let (Some(control), Some(camera)) = (
             self.imops_tx.get(camera_name),
             self.my_state
                 .imops
@@ -466,9 +465,12 @@ impl<'a> FloCoordinator<'a> {
         if old == params {
             return Ok(());
         }
+        let on_off = |enabled| if enabled { "on" } else { "off" };
         tracing::info!(
-            "{src:?} changed FLO's detector on camera {camera_name:?}: threshold {} -> {}, \
-             center ({}, {}) -> ({}, {})",
+            "{src:?} changed FLO's detector on camera {camera_name:?}: {} -> {}, threshold \
+             {} -> {}, center ({}, {}) -> ({}, {})",
+            on_off(old.enabled),
+            on_off(params.enabled),
             old.threshold,
             params.threshold,
             old.center_x,
@@ -477,8 +479,8 @@ impl<'a> FloCoordinator<'a> {
             params.center_y,
         );
         camera.params = params;
-        params_tx.send_replace(params);
-        if params_tx.is_closed() {
+        control.send_replace(params);
+        if control.is_closed() {
             tracing::warn!(
                 "camera {camera_name:?}'s detector has stopped, so the change cannot take effect"
             );
@@ -2963,17 +2965,15 @@ mod tests {
     #[test]
     fn detector_changes_reach_the_camera_the_bui_and_the_writer() {
         let initial = flo_core::ImOpsParams {
+            enabled: true,
             threshold: 200,
             center_x: 640,
             center_y: 512,
         };
-        let params_tx = watch::Sender::new(initial);
-        let mut params_rx = params_tx.subscribe();
+        let control = ImOpsControl::new(initial);
+        let mut params_rx = control.subscribe();
         let mut main = embedded_camera(StrandCamRole::Main, "main");
-        main.imops = Some(ImOpsControl {
-            enabled: true,
-            params_tx,
-        });
+        main.imops = Some(control);
         let strand_cams = InitializedStrandCams {
             secondary_cam_name: None,
             embedded: vec![main],
@@ -3023,7 +3023,6 @@ mod tests {
                 flo_core::CameraImOps {
                     camera_name: "main".into(),
                     role: StrandCamRole::Main,
-                    enabled: true,
                     params,
                 },
             ]))
@@ -3039,6 +3038,7 @@ mod tests {
         assert_eq!(coordinator.my_state.imops[0].params, initial);
 
         let changed = flo_core::ImOpsParams {
+            enabled: true,
             threshold: 150,
             center_x: 600,
             center_y: 500,
@@ -3054,12 +3054,33 @@ mod tests {
             format!("{:?}", expected_settings(changed))
         );
 
+        // Switching the detector off is a change like any other; sending the
+        // settings already in effect does nothing.
+        let off = flo_core::ImOpsParams {
+            enabled: false,
+            ..changed
+        };
+        coordinator
+            .set_imops_params("main", off, &CommandSource::Bui)
+            .unwrap();
+        assert!(!params_rx.borrow_and_update().enabled);
+        assert!(!from_device_http_rx.borrow().imops[0].params.enabled);
+        assert_eq!(
+            next_settings(&mut flo_saver_rx),
+            format!("{:?}", expected_settings(off))
+        );
+        coordinator
+            .set_imops_params("main", off, &CommandSource::Bui)
+            .unwrap();
+        assert!(!params_rx.has_changed().unwrap());
+        assert!(flo_saver_rx.try_recv().is_err());
+
         coordinator
             .set_imops_params("no-such-camera", initial, &CommandSource::Bui)
             .unwrap();
         assert!(!params_rx.has_changed().unwrap());
         assert!(flo_saver_rx.try_recv().is_err());
-        assert_eq!(coordinator.my_state.imops[0].params, changed);
+        assert_eq!(coordinator.my_state.imops[0].params, off);
     }
 
     #[tokio::test]

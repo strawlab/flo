@@ -31,14 +31,10 @@ pub struct CameraRegistration {
     pub imops: Option<ImOpsControl>,
 }
 
-/// FLO's handle on the detector a [`CameraHost`] runs for one camera.
-pub struct ImOpsControl {
-    /// Whether the detector runs at all. Fixed for the life of the host.
-    pub enabled: bool,
-    /// The detector's current parameters. The host reads every change from
-    /// this and applies it from the next frame; FLO is the only writer.
-    pub params_tx: tokio::sync::watch::Sender<flo_core::ImOpsParams>,
-}
+/// FLO's handle on the detector a [`CameraHost`] runs for one camera: its
+/// current settings. The host reads every change and applies it from the next
+/// frame; FLO is the only writer.
+pub type ImOpsControl = tokio::sync::watch::Sender<flo_core::ImOpsParams>;
 
 /// Runtime resources made available to an in-process [`CameraHost`].
 pub struct CameraHostContext<'a> {

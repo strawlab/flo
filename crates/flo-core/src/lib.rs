@@ -146,15 +146,14 @@ impl DisplaySource {
     }
 }
 
-/// The parameters of FLO's threshold-and-moments detector which the operator
-/// may change while FLO runs. Start-up values come from each camera's `imops`
-/// block in the `flo-strand-cam` config section.
-///
-/// Whether the detector runs at all is deliberately not among them: switching
-/// detection off would switch tracking off, possibly mid-flight, so that stays
-/// a config-file change and a restart.
+/// The settings of FLO's threshold-and-moments detector on one camera, all of
+/// which the operator may change while FLO runs. Start-up values come from
+/// each camera's `imops` block in the `flo-strand-cam` config section.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone, Copy)]
 pub struct ImOpsParams {
+    /// Whether the detector runs. Off, the camera reports no detections, so
+    /// tracking from it stops.
+    pub enabled: bool,
     /// Pixels darker than this are excluded before the moments are taken.
     pub threshold: u8,
     /// The image point the controller steers the subject towards.
@@ -167,8 +166,6 @@ pub struct ImOpsParams {
 pub struct CameraImOps {
     pub camera_name: String,
     pub role: StrandCamRole,
-    /// Fixed at start-up; see [`ImOpsParams`] for why.
-    pub enabled: bool,
     pub params: ImOpsParams,
 }
 

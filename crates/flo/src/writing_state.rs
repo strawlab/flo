@@ -494,8 +494,8 @@ fn test_imops_settings(threshold: u8) -> flo_core::ImOpsSettings {
     flo_core::ImOpsSettings::new(vec![flo_core::CameraImOps {
         camera_name: "main".into(),
         role: flo_core::StrandCamRole::Main,
-        enabled: true,
         params: flo_core::ImOpsParams {
+            enabled: true,
             threshold,
             center_x: 640,
             center_y: 512,
@@ -997,10 +997,11 @@ The archive typically contains:
 - `tracking_state.csv` — per-update tracking estimates and motor commands
   (estimated and observed pan/tilt/distance, motor commands, predictions).
 - `centroid.csv` — subject image coordinates received from the camera.
-- `imops.yaml` — FLO's detector settings (threshold and image center, per
-  tracking camera) in effect when the recording began (`schema_version: 1`). The operator can change
-  these from the BUI while FLO runs; each change made during the recording is
-  in `broadway.jsonl` as a `SetImOpsParams` command, stamped with when it
+- `imops.yaml` — FLO's detector settings (on or off, threshold and image
+  center, per tracking camera) in effect when the recording began
+  (`schema_version: 1`). The operator can change these from the BUI while FLO
+  runs; each change made during the recording is in `broadway.jsonl` as a
+  `SetImOpsParams` command carrying all four settings, stamped with when it
   happened. In a post-trigger recording the buffered stretch before the trigger
   predates this snapshot, so a `SetImOpsParams` in that stretch was made before
   it, not after.
